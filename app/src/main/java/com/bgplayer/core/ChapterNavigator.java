@@ -12,9 +12,8 @@ import java.util.Set;
  *   - there is a non-excluded chapter after the current position -> seek to it
  *   - otherwise (last allowed chapter, or no chapters) -> next file if there is one
  *   - otherwise -> back to the first allowed chapter (start of the video)
- * Previous:
- *   - more than RESTART_THRESHOLD_MS into the current (allowed) chapter -> its start
- *   - otherwise the closest earlier non-excluded chapter
+ * Previous (always the PREVIOUS chapter, never a restart of the current one):
+ *   - the closest earlier non-excluded chapter (the part before the first chapter counts as a chapter at 0)
  *   - none -> previous file if there is one, otherwise the first allowed chapter
  * Auto skip (during playback):
  *   - position inside an excluded chapter -> next allowed chapter; none after it ->
@@ -24,7 +23,6 @@ public final class ChapterNavigator {
 
     private static final String TAG = "ChapterNav";
 
-    public static final long RESTART_THRESHOLD_MS = 3000;
     /** A chapter starting within this distance after the position counts as "current" (just seeked there). */
     public static final long TOLERANCE_MS = 500;
 
@@ -81,24 +79,19 @@ public final class ChapterNavigator {
 
     public static Action previous(List<Chapter> chapters, long positionMs, boolean hasPreviousItem, Set<Long> excluded) {
         Action a = null;
+        // Current chapter (a chapter starting just ahead of the position counts as current: seek imprecision).
         int idx = Chapter.indexAt(chapters, positionMs + TOLERANCE_MS);
-        long curStart = idx >= 0 ? chapters.get(idx).startMs : 0;
-        boolean curAllowed = idx < 0 || !excluded.contains(curStart);
-        if (curAllowed && positionMs - curStart > RESTART_THRESHOLD_MS) {
-            a = Action.seek(curStart);
-        } else {
-            for (int i = idx - 1; i >= 0; i--) {
-                if (!excluded.contains(chapters.get(i).startMs)) {
-                    a = Action.seek(chapters.get(i).startMs);
-                    break;
-                }
+        for (int i = idx - 1; i >= 0; i--) {
+            if (!excluded.contains(chapters.get(i).startMs)) {
+                a = Action.seek(chapters.get(i).startMs);
+                break;
             }
-            if (a == null && idx == 0 && curStart > 0 && positionMs > TOLERANCE_MS) {
-                // Area before the first chapter counts as a chapter starting at 0.
-                a = Action.seek(0);
-            }
-            if (a == null) a = hasPreviousItem ? Action.previousItem() : Action.seek(firstAllowedStart(chapters, excluded));
         }
+        if (a == null && idx >= 0 && chapters.get(0).startMs > 0) {
+            // The part before the first chapter counts as a chapter starting at 0.
+            a = Action.seek(0);
+        }
+        if (a == null) a = hasPreviousItem ? Action.previousItem() : Action.seek(firstAllowedStart(chapters, excluded));
         BgLog.d(TAG, "previous: pos=" + positionMs + " chapters=" + chapters.size() + " idx=" + idx
                 + " excluded=" + excluded.size() + " hasPrev=" + hasPreviousItem + " -> " + a);
         return a;
