@@ -23,7 +23,9 @@ import com.bgplayer.core.BgLog
 import com.bgplayer.core.Chapter
 import com.bgplayer.core.ChapterNavigator
 import com.bgplayer.core.ChapterReader
+import com.bgplayer.core.ForegroundPolicy
 import com.bgplayer.core.HeadsetButtonDetector
+import com.bgplayer.core.PlaybackSnapshot
 import com.bgplayer.core.RandomAccessSource
 import com.bgplayer.core.SleepTimer
 import com.google.common.util.concurrent.Futures
@@ -46,6 +48,7 @@ class PlaybackService : MediaSessionService() {
     private var session: MediaSession? = null
     private lateinit var detector: HeadsetButtonDetector
     private lateinit var sleepTimer: SleepTimer
+    private lateinit var foregroundPolicy: ForegroundPolicy
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor { r -> Thread(r, "chapters") }
 
@@ -76,6 +79,12 @@ class PlaybackService : MediaSessionService() {
         exo.addListener(playerListener)
 
         val scheduler = HandlerScheduler(main)
+        foregroundPolicy = ForegroundPolicy(scheduler, { keep, reason ->
+            BgLog.i(TAG, "foreground policy: keep=$keep ($reason)")
+            // Becoming "keep" is applied by Media3's own notification updates (see onUpdateNotification).
+            // Losing it must be pushed explicitly: nothing else happens in the player at that moment.
+            if (!keep) session?.let { onUpdateNotification(it, false) }
+        }, ForegroundPolicy.DEFAULT_PAUSE_TIMEOUT_MS)
         detector = HeadsetButtonDetector(scheduler) { action ->
             BgLog.i(TAG, "headset action $action")
             when (action) {
@@ -111,6 +120,24 @@ class PlaybackService : MediaSessionService() {
             .setSessionActivity(pending)
             .build()
         PlayerHub.service = this
+        restoreSnapshot()
+        updateForegroundPolicy("onCreate")
+    }
+
+    /**
+     * Media3 asks to start the foreground only while playing. We also keep it for
+     * ForegroundPolicy.DEFAULT_PAUSE_TIMEOUT_MS after a pause, otherwise with the screen off
+     * Android freezes/kills the paused service within ~1 minute and the headset can't resume.
+     */
+    override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
+        val keep = startInForegroundRequired || foregroundPolicy.keepForeground()
+        BgLog.d(TAG, "onUpdateNotification media3Wants=$startInForegroundRequired policy=${foregroundPolicy.keepForeground()} -> foreground=$keep")
+        try {
+            super.onUpdateNotification(session, keep)
+        } catch (t: Throwable) {
+            BgLog.e(TAG, "foreground update failed (keep=$keep), falling back to Media3 default", t)
+            if (keep != startInForegroundRequired) super.onUpdateNotification(session, startInForegroundRequired)
+        }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? {
@@ -121,11 +148,15 @@ class PlaybackService : MediaSessionService() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         val keep = exo.playWhenReady && exo.mediaItemCount > 0
         BgLog.i(TAG, "onTaskRemoved, keepPlaying=$keep")
+        saveSnapshot("task removed")
         if (!keep) stopSelf()
     }
 
     override fun onDestroy() {
         BgLog.i(TAG, "onDestroy")
+        saveSnapshot("destroy")
+        main.removeCallbacks(periodicSave)
+        foregroundPolicy.release()
         PlayerHub.service = null
         sleepTimer.cancel()
         detector.reset()
@@ -229,6 +260,67 @@ class PlaybackService : MediaSessionService() {
 
     // ------------------------------------------------------------------ internals
 
+    // ------------------------------------------------------------------ foreground + persistence
+
+    private fun updateForegroundPolicy(why: String) {
+        val active = exo.playWhenReady &&
+                (exo.playbackState == Player.STATE_READY || exo.playbackState == Player.STATE_BUFFERING)
+        BgLog.v(TAG, "foreground policy update [$why] active=$active items=${exo.mediaItemCount}")
+        foregroundPolicy.update(active, exo.mediaItemCount > 0)
+    }
+
+    private val periodicSave = object : Runnable {
+        override fun run() {
+            saveSnapshot("periodic")
+            main.postDelayed(this, 10_000)
+        }
+    }
+
+    private fun currentSnapshot(): PlaybackSnapshot? {
+        if (exo.mediaItemCount == 0) return null
+        val items = (0 until exo.mediaItemCount).map { i ->
+            val mi = exo.getMediaItemAt(i)
+            val uri = mi.localConfiguration?.uri?.toString() ?: mi.mediaId
+            PlaybackSnapshot.Item(uri, mi.mediaMetadata.title?.toString())
+        }
+        return PlaybackSnapshot(items, exo.currentMediaItemIndex, exo.currentPosition.coerceAtLeast(0), System.currentTimeMillis())
+    }
+
+    private fun saveSnapshot(why: String) {
+        val snap = currentSnapshot() ?: return
+        Prefs.playbackSnapshot = snap.encode()
+        if (why == "periodic") BgLog.v(TAG, "saved $snap [$why]") else BgLog.i(TAG, "saved $snap [$why]")
+    }
+
+    private fun loadSnapshot(): PlaybackSnapshot? = PlaybackSnapshot.decode(Prefs.playbackSnapshot)
+
+    private fun snapshotItems(snap: PlaybackSnapshot): List<MediaItem> = snap.items.map { it ->
+        val uri = Uri.parse(it.uri)
+        MediaItem.Builder()
+            .setMediaId(it.uri)
+            .setUri(uri)
+            .setRequestMetadata(MediaItem.RequestMetadata.Builder().setMediaUri(uri).build())
+            .setMediaMetadata(
+                androidx.media3.common.MediaMetadata.Builder()
+                    .setTitle(it.title).setDisplayTitle(it.title).build()
+            )
+            .build()
+    }
+
+    /** After the process was killed: put the last playlist back, paused at the saved position. */
+    private fun restoreSnapshot() {
+        if (exo.mediaItemCount > 0) return
+        val snap = loadSnapshot()
+        if (snap == null) {
+            BgLog.i(TAG, "restore: nothing saved")
+            return
+        }
+        BgLog.i(TAG, "restore $snap '${snap.items[snap.index].title}' (saved ${(System.currentTimeMillis() - snap.savedAtMs) / 1000}s ago)")
+        exo.setMediaItems(snapshotItems(snap), snap.index, snap.positionMs)
+        exo.playWhenReady = false
+        exo.prepare()
+    }
+
     private fun chaptersForNavigation(): List<Chapter> {
         val id = exo.currentMediaItem?.mediaId
         val ch = id?.let { chapterCache[it] }
@@ -275,18 +367,24 @@ class PlaybackService : MediaSessionService() {
             BgLog.i(TAG, "item -> '${mediaItem?.mediaMetadata?.title}' index=${exo.currentMediaItemIndex}/" +
                     "${exo.mediaItemCount} reason=${transitionName(reason)}")
             loadChapters(mediaItem)
+            updateForegroundPolicy("item transition")
+            saveSnapshot("item transition")
         }
 
         override fun onPlaybackStateChanged(state: Int) {
             BgLog.i(TAG, "state ${stateName(state)} pos=${exo.currentPosition}")
+            updateForegroundPolicy("state ${stateName(state)}")
         }
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             BgLog.i(TAG, "isPlaying=$isPlaying")
+            main.removeCallbacks(periodicSave)
+            if (isPlaying) main.postDelayed(periodicSave, 10_000) else saveSnapshot("not playing")
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
             BgLog.i(TAG, "playWhenReady=$playWhenReady reason=${pwrReasonName(reason)}")
+            updateForegroundPolicy("playWhenReady=$playWhenReady")
         }
 
         override fun onPlaybackSuppressionReasonChanged(reason: Int) {
@@ -303,6 +401,7 @@ class PlaybackService : MediaSessionService() {
         ) {
             BgLog.v(TAG, "discontinuity reason=$reason ${oldPosition.positionMs}ms -> ${newPosition.positionMs}ms " +
                     "(item ${oldPosition.mediaItemIndex} -> ${newPosition.mediaItemIndex})")
+            if (reason == Player.DISCONTINUITY_REASON_SEEK) saveSnapshot("seek")
         }
 
         override fun onTracksChanged(tracks: Tracks) {
@@ -323,6 +422,21 @@ class PlaybackService : MediaSessionService() {
         ): MediaSession.ConnectionResult {
             BgLog.d(TAG, "controller connected: ${controller.packageName} uid=${controller.uid}")
             return super.onConnect(session, controller)
+        }
+
+        /**
+         * Headset "play" after the process was killed: the system wakes the app through
+         * MediaButtonReceiver and Media3 asks what to play.
+         */
+        override fun onPlaybackResumption(
+            mediaSession: MediaSession, controller: MediaSession.ControllerInfo
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> {
+            val snap = currentSnapshot() ?: loadSnapshot()
+            BgLog.i(TAG, "playback resumption requested by ${controller.packageName}: $snap")
+            if (snap == null) return Futures.immediateFailedFuture(UnsupportedOperationException("nothing to resume"))
+            return Futures.immediateFuture(
+                MediaSession.MediaItemsWithStartPosition(snapshotItems(snap), snap.index, snap.positionMs)
+            )
         }
 
         override fun onDisconnected(session: MediaSession, controller: MediaSession.ControllerInfo) {

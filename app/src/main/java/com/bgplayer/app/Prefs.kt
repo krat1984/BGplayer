@@ -46,6 +46,11 @@ object Prefs {
         get() = sp.getString(KEY_LAST_FOLDER, null)
         set(v) = sp.edit().putString(KEY_LAST_FOLDER, v).apply()
 
+    /** Encoded PlaybackSnapshot (has its own version inside; a foreign version is ignored). */
+    var playbackSnapshot: String?
+        get() = sp.getString("playback_snapshot", null)
+        set(v) = sp.edit().putString("playback_snapshot", v).apply()
+
     var lastTimerMinutes: Int
         get() = sp.getInt(KEY_LAST_TIMER_MIN, 30)
         set(v) = sp.edit().putInt(KEY_LAST_TIMER_MIN, v).apply()
