@@ -107,6 +107,7 @@ class PlayerActivity : AppCompatActivity() {
             PlayerHub.service?.nextChapter("ui") ?: BgLog.w(TAG, "service not running")
         }
         findViewById<Button>(R.id.btnChapters).setOnClickListener { showChapters() }
+        findViewById<Button>(R.id.btnExclusions).setOnClickListener { showExclusionsMenu() }
         btnLoop.setOnClickListener { toggleLoop() }
         findViewById<Button>(R.id.btnTimer).setOnClickListener { showTimerDialog() }
         findViewById<Button>(R.id.btnLogs).setOnClickListener {
@@ -318,12 +319,77 @@ class PlayerActivity : AppCompatActivity() {
             return
         }
         val cur = Chapter.indexAt(chapters, s!!.currentPositionMs())
+        val info = s.exclusionInfo()
         val names = chapters.mapIndexed { i, ch ->
-            (if (i == cur) "▶ " else "") + Chapter.formatTime(ch.startMs) + "  " + ch.title.ifEmpty { "Глава ${i + 1}" }
+            val mark = when {
+                i == cur -> "▶ "
+                s.isChapterExcluded(i) -> "✕ "
+                else -> ""
+            }
+            mark + Chapter.formatTime(ch.startMs) + "  " + ch.title.ifEmpty { "Глава ${i + 1}" }
         }.toTypedArray()
+        val title = when {
+            info == null || info.excludedCount == 0 -> "Главы"
+            info.enabled -> "Главы (✕ — пропускаются)"
+            else -> "Главы (✕ — исключены, режим выключен)"
+        }
         AlertDialog.Builder(this)
-            .setTitle("Главы")
-            .setItems(names) { _, i -> s.seekToChapter(i) }
+            .setTitle(title)
+            .setItems(names) { _, i ->
+                BgLog.i(TAG, "chapters list: chose #$i excluded=${s.isChapterExcluded(i)}")
+                s.seekToChapter(i)
+            }
+            .show()
+    }
+
+    private fun showExclusionsMenu() {
+        val s = PlayerHub.service
+        val info = s?.exclusionInfo()
+        BgLog.i(TAG, "click: exclusions menu, info=${info?.let { "enabled=${it.enabled} excluded=${it.excludedCount}/${it.chapterCount}" }}")
+        if (s == null || info == null) {
+            Toast.makeText(this, "Сначала откройте видео", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (info.chapterCount == 0) {
+            Toast.makeText(this, "В этом видео нет глав — исключать нечего", Toast.LENGTH_LONG).show()
+            return
+        }
+        val items = arrayOf(
+            if (info.enabled) "✓ Исключение глав: включено" else "Исключение глав: выключено",
+            "Сброс исключений (${info.excludedCount})"
+        )
+        AlertDialog.Builder(this)
+            .setTitle(info.title)
+            .setItems(items) { _, i ->
+                if (i == 0) {
+                    val on = !info.enabled
+                    s.setExclusionsEnabled(on)
+                    Toast.makeText(
+                        this,
+                        if (on) "Исключение глав включено: «следующая глава» запоминает пропущенную главу"
+                        else "Исключение глав выключено",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    confirmResetExclusions(s, info.excludedCount)
+                }
+            }
+            .show()
+    }
+
+    private fun confirmResetExclusions(s: PlaybackService, count: Int) {
+        if (count == 0) {
+            Toast.makeText(this, "Исключённых глав нет", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Сброс исключений")
+            .setMessage("Вернуть $count исключённых глав этого файла?")
+            .setPositiveButton("Сбросить") { _, _ ->
+                val n = s.resetExclusions()
+                Toast.makeText(this, "Исключения сброшены: $n", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Отмена") { _, _ -> BgLog.i(TAG, "exclusions reset cancelled") }
             .show()
     }
 
@@ -402,6 +468,7 @@ class PlayerActivity : AppCompatActivity() {
                 val i = Chapter.indexAt(ch, s.currentPositionMs())
                 if (i >= 0) parts.add("глава ${i + 1}/${ch.size}: ${ch[i].title}")
             }
+            s.exclusionInfo()?.takeIf { it.enabled }?.let { parts.add("✕ искл.: ${it.excludedCount}") }
             val rem = s.sleepRemainingMs
             if (rem >= 0) parts.add("⏾ ${Chapter.formatTime(rem)}")
         }

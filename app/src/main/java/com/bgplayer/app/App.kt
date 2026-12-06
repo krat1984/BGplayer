@@ -18,6 +18,7 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         val prefsReset = Prefs.init(this)
+        ExclusionStore.init(this)
         fileSink = RotatingFileSink(File(filesDir, "logs"), 1_000_000, 3)
         BgLog.addSink(LogcatSink)
         BgLog.addSink(fileSink)

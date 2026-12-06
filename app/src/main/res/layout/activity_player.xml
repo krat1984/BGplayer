@@ -38,6 +38,7 @@
                 <Button android:id="@+id/btnPrevChapter" style="@style/BarButton" android:text="⏮ Глава" />
                 <Button android:id="@+id/btnNextChapter" style="@style/BarButton" android:text="Глава ⏭" />
                 <Button android:id="@+id/btnChapters" style="@style/BarButton" android:text="Главы" />
+                <Button android:id="@+id/btnExclusions" style="@style/BarButton" android:text="Исключения" />
                 <Button android:id="@+id/btnLoop" style="@style/BarButton" android:text="Повтор" />
                 <Button android:id="@+id/btnTimer" style="@style/BarButton" android:text="Таймер" />
                 <Button android:id="@+id/btnLogs" style="@style/BarButton" android:text="Логи" />

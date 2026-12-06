@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import android.view.KeyEvent
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
@@ -21,6 +22,7 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.bgplayer.core.BgLog
 import com.bgplayer.core.Chapter
+import com.bgplayer.core.ChapterExclusions
 import com.bgplayer.core.ChapterNavigator
 import com.bgplayer.core.ChapterReader
 import com.bgplayer.core.ForegroundPolicy
@@ -54,6 +56,11 @@ class PlaybackService : MediaSessionService() {
 
     /** In-memory only (no cache between launches): mediaId -> chapters. */
     private val chapterCache = HashMap<String, List<Chapter>>()
+
+    /** mediaId -> file key (name + size) used for per-file chapter exclusions. */
+    private val fileKeys = HashMap<String, String>()
+    /** file key -> exclusions (loaded from ExclusionStore on first use). */
+    private val exclusionsByFile = HashMap<String, ChapterExclusions>()
 
     @Volatile var sleepRemainingMs: Long = -1
         private set
@@ -156,6 +163,7 @@ class PlaybackService : MediaSessionService() {
         BgLog.i(TAG, "onDestroy")
         saveSnapshot("destroy")
         main.removeCallbacks(periodicSave)
+        main.removeCallbacks(autoSkipCheck)
         foregroundPolicy.release()
         PlayerHub.service = null
         sleepTimer.cancel()
@@ -191,24 +199,115 @@ class PlaybackService : MediaSessionService() {
             .build()
     }
 
+    /** Chosen in the "Главы" list: plays the chapter; an excluded one is un-excluded (agreed behaviour). */
     fun seekToChapter(index: Int) {
         val ch = currentChapters().getOrNull(index) ?: return
+        val ex = currentExclusions()
+        if (ex != null && ex.isExcluded(ch)) {
+            ex.unexclude(ch.startMs)
+            persistExclusions()
+            BgLog.i(TAG, "chapter #$index '${ch.title}' chosen in list -> exclusion removed")
+        }
         BgLog.i(TAG, "seek to chapter #$index '${ch.title}' at ${ch.startMs}ms")
         exo.seekTo(ch.startMs)
     }
 
     fun nextChapter(source: String) {
         val chapters = chaptersForNavigation()
-        val a = ChapterNavigator.next(chapters, exo.currentPosition, exo.hasNextMediaItem())
+        val pos = exo.currentPosition
+        val ex = currentExclusions()
+        if (ex != null && ex.isEnabled && chapters.isNotEmpty()) {
+            // Exclusion mode: the chapter being skipped is remembered for this file.
+            val idx = Chapter.indexAt(chapters, pos + ChapterNavigator.TOLERANCE_MS)
+            if (ex.recordSkip(chapters, idx)) persistExclusions()
+        }
+        val a = ChapterNavigator.next(chapters, pos, exo.hasNextMediaItem(), ex?.activeExcludedStarts() ?: emptySet())
         BgLog.i(TAG, "next chapter [$source] -> $a")
         apply(a)
     }
 
     fun previousChapter(source: String) {
         val chapters = chaptersForNavigation()
-        val a = ChapterNavigator.previous(chapters, exo.currentPosition, exo.hasPreviousMediaItem())
+        val ex = currentExclusions()
+        val a = ChapterNavigator.previous(chapters, exo.currentPosition, exo.hasPreviousMediaItem(),
+            ex?.activeExcludedStarts() ?: emptySet())
         BgLog.i(TAG, "previous chapter [$source] -> $a")
         apply(a)
+    }
+
+    // ------------------------------------------------------------------ chapter exclusions (per file)
+
+    class ExclusionInfo(val title: String, val enabled: Boolean, val excludedCount: Int, val chapterCount: Int)
+
+    /** null while no file is open or its chapters/key are not loaded yet. */
+    fun exclusionInfo(): ExclusionInfo? {
+        val item = exo.currentMediaItem ?: return null
+        val chapters = chapterCache[item.mediaId] ?: return null
+        val ex = currentExclusions() ?: return null
+        return ExclusionInfo(item.mediaMetadata.title?.toString() ?: "", ex.isEnabled, ex.countIn(chapters), chapters.size)
+    }
+
+    fun isChapterExcluded(index: Int): Boolean {
+        val ch = currentChapters().getOrNull(index) ?: return false
+        return currentExclusions()?.isExcluded(ch) ?: false
+    }
+
+    fun setExclusionsEnabled(on: Boolean) {
+        val ex = currentExclusions() ?: return
+        ex.setEnabled(on)
+        persistExclusions()
+        BgLog.i(TAG, "chapter exclusion mode ${if (on) "ON" else "OFF"} for '${currentFileKey()}'")
+    }
+
+    /** @return how many exclusions were removed for the current file. */
+    fun resetExclusions(): Int {
+        val ex = currentExclusions() ?: return 0
+        val n = ex.clear()
+        persistExclusions()
+        BgLog.i(TAG, "exclusions reset for '${currentFileKey()}': $n removed")
+        return n
+    }
+
+    private fun currentFileKey(): String? = exo.currentMediaItem?.mediaId?.let { fileKeys[it] }
+
+    private fun currentExclusions(): ChapterExclusions? {
+        val key = currentFileKey() ?: return null
+        return exclusionsByFile.getOrPut(key) { ExclusionStore.load(key) }
+    }
+
+    private fun persistExclusions() {
+        val key = currentFileKey() ?: return
+        exclusionsByFile[key]?.let { ExclusionStore.save(key, it) }
+    }
+
+    /** While playing: leave an excluded chapter as soon as playback enters it. */
+    private val autoSkipCheck = object : Runnable {
+        override fun run() {
+            main.postDelayed(this, 250)
+            val ex = currentExclusions() ?: return
+            if (!ex.isEnabled || ex.excludedStarts().isEmpty()) return
+            val chapters = exo.currentMediaItem?.mediaId?.let { chapterCache[it] } ?: return
+            val a = ChapterNavigator.autoSkip(chapters, exo.currentPosition, ex.excludedStarts(),
+                exo.repeatMode == Player.REPEAT_MODE_ONE, exo.hasNextMediaItem()) ?: return
+            BgLog.i(TAG, "auto skip -> $a")
+            apply(a)
+        }
+    }
+
+    /** Identifies a file by name + size, so it is recognised however it was opened. */
+    private fun fileKeyFor(uri: Uri, fallbackName: String): String {
+        try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val name = c.getString(0) ?: fallbackName
+                    val size = if (c.isNull(1)) -1L else c.getLong(1)
+                    if (size > 0) return "$name|$size"
+                }
+            }
+        } catch (t: Throwable) {
+            BgLog.w(TAG, "no name/size for $uri, exclusions keyed by uri", t)
+        }
+        return "uri:$uri"
     }
 
     fun togglePlayPause(source: String) {
@@ -333,6 +432,8 @@ class PlaybackService : MediaSessionService() {
             ChapterNavigator.Kind.SEEK -> exo.seekTo(a.positionMs)
             ChapterNavigator.Kind.NEXT_ITEM -> exo.seekToNextMediaItem()
             ChapterNavigator.Kind.PREVIOUS_ITEM -> exo.seekToPreviousMediaItem()
+            ChapterNavigator.Kind.END ->
+                if (exo.duration != C.TIME_UNSET) exo.seekTo(exo.duration) else exo.pause()
             null -> {}
         }
     }
@@ -358,7 +459,12 @@ class PlaybackService : MediaSessionService() {
                 BgLog.e(TAG, "cannot open '$name' for chapters", t)
                 emptyList()
             }
-            main.post { chapterCache[id] = result }
+            val key = fileKeyFor(uri, name)
+            BgLog.d(TAG, "file key for '$name': $key")
+            main.post {
+                chapterCache[id] = result
+                fileKeys[id] = key
+            }
         }
     }
 
@@ -379,7 +485,13 @@ class PlaybackService : MediaSessionService() {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             BgLog.i(TAG, "isPlaying=$isPlaying")
             main.removeCallbacks(periodicSave)
-            if (isPlaying) main.postDelayed(periodicSave, 10_000) else saveSnapshot("not playing")
+            main.removeCallbacks(autoSkipCheck)
+            if (isPlaying) {
+                main.postDelayed(periodicSave, 10_000)
+                main.post(autoSkipCheck)
+            } else {
+                saveSnapshot("not playing")
+            }
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
