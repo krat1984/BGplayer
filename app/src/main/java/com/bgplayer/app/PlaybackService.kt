@@ -44,6 +44,8 @@ class PlaybackService : MediaSessionService() {
 
     companion object {
         private const val TAG = "Service"
+        /** While playing, the position is saved this often: a kill loses at most this much. */
+        private const val SAVE_INTERVAL_MS = 2_000L
     }
 
     private lateinit var exo: ExoPlayer
@@ -371,7 +373,7 @@ class PlaybackService : MediaSessionService() {
     private val periodicSave = object : Runnable {
         override fun run() {
             saveSnapshot("periodic")
-            main.postDelayed(this, 10_000)
+            main.postDelayed(this, SAVE_INTERVAL_MS)
         }
     }
 
@@ -388,7 +390,8 @@ class PlaybackService : MediaSessionService() {
     private fun saveSnapshot(why: String) {
         val snap = currentSnapshot() ?: return
         Prefs.playbackSnapshot = snap.encode()
-        if (why == "periodic") BgLog.v(TAG, "saved $snap [$why]") else BgLog.i(TAG, "saved $snap [$why]")
+        // Periodic saves are not logged (every 2 s would flood the log); all others are.
+        if (why != "periodic") BgLog.i(TAG, "saved $snap [$why]")
     }
 
     private fun loadSnapshot(): PlaybackSnapshot? = PlaybackSnapshot.decode(Prefs.playbackSnapshot)
@@ -487,7 +490,7 @@ class PlaybackService : MediaSessionService() {
             main.removeCallbacks(periodicSave)
             main.removeCallbacks(autoSkipCheck)
             if (isPlaying) {
-                main.postDelayed(periodicSave, 10_000)
+                main.postDelayed(periodicSave, SAVE_INTERVAL_MS)
                 main.post(autoSkipCheck)
             } else {
                 saveSnapshot("not playing")

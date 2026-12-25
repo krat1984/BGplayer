@@ -34,6 +34,8 @@ import androidx.media3.session.SessionToken
 import androidx.media3.ui.PlayerView
 import com.bgplayer.core.BgLog
 import com.bgplayer.core.Chapter
+import com.bgplayer.core.PlaybackSnapshot
+import com.bgplayer.core.RestorePolicy
 import com.google.common.util.concurrent.ListenableFuture
 import java.util.concurrent.Executors
 
@@ -121,13 +123,15 @@ class PlayerActivity : AppCompatActivity() {
             BgLog.i(TAG, "requesting POST_NOTIFICATIONS")
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-        handleViewIntent(intent)
+        // After a process death Android recreates the activity / relaunches it from recents with the
+        // OLD intent: replaying an old "open with" would start the file from 0 over the restored position.
+        handleViewIntent(intent, recreated = savedInstanceState != null)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         BgLog.i(TAG, "onNewIntent action=${intent.action} data=${intent.data}")
-        handleViewIntent(intent)
+        handleViewIntent(intent, recreated = false)
     }
 
     override fun onStart() {
@@ -201,12 +205,21 @@ class PlayerActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ playback
 
-    private fun handleViewIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_VIEW && intent.data != null) {
-            val uri = intent.data!!
-            BgLog.i(TAG, "open from other app: $uri")
-            play(listOf(itemFor(uri, displayName(uri))), 0)
+    private fun handleViewIntent(intent: Intent?, recreated: Boolean) {
+        intent ?: return
+        val fromRecents = (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        val fresh = RestorePolicy.isFreshOpenRequest(
+            intent.action == Intent.ACTION_VIEW, intent.data != null, recreated, fromRecents
+        )
+        if (!fresh) return
+        val uri = intent.data!!
+        BgLog.i(TAG, "open from other app: $uri")
+        // Try to keep access after a process death (works only if the other app allows it).
+        val persistable = uri.scheme == "content" && persist(uri)
+        if (!persistable) {
+            BgLog.w(TAG, "'open with' gave temporary access only: after a process death this file may not reopen")
         }
+        play(listOf(itemFor(uri, displayName(uri))), 0)
     }
 
     private fun play(items: List<MediaItem>, startIndex: Int) {
@@ -216,8 +229,11 @@ class PlayerActivity : AppCompatActivity() {
             pendingItems = items to startIndex
             return
         }
-        BgLog.i(TAG, "play ${items.size} item(s) from index $startIndex")
-        c.setMediaItems(items, startIndex, 0L)
+        val start = RestorePolicy.startFor(
+            items.map { it.mediaId }, startIndex, PlaybackSnapshot.decode(Prefs.playbackSnapshot)
+        )
+        BgLog.i(TAG, "play ${items.size} item(s) from $start (requested index $startIndex)")
+        c.setMediaItems(items, start.index, start.positionMs)
         c.prepare()
         c.play()
     }
@@ -230,13 +246,16 @@ class PlayerActivity : AppCompatActivity() {
             .setMediaMetadata(MediaMetadata.Builder().setTitle(name).setDisplayTitle(name).build())
             .build()
 
-    private fun persist(uri: Uri) {
+    /** @return true if access to the uri survives a process death. */
+    private fun persist(uri: Uri): Boolean =
         try {
             contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            BgLog.d(TAG, "persistent read access kept for $uri")
+            true
         } catch (t: Throwable) {
-            BgLog.w(TAG, "cannot persist permission for $uri", t)
+            BgLog.w(TAG, "cannot persist permission for $uri: ${t.message}")
+            false
         }
-    }
 
     private fun onFolderPicked(tree: Uri) {
         persist(tree)
